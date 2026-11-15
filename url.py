@@ -1,5 +1,10 @@
 import socket
 import ssl
+import urllib.parse
+import time
+
+
+cache = {}
 
 
 
@@ -10,24 +15,55 @@ import ssl
 
 class URL:
 
-    #The request() method is where we parse the host name  and path from the url,
-    # create the socket and connect to the designated server,
-    #and make the 'request' to download the webpage we want.
 
     
         
     def __init__(self, url):
-        self.scheme, url = url.split("://", 1)
-        assert self.scheme in ["http", "https", "file"]
+        self.url = url
+        self.host = None 
+        self.port = None
+
+        self.scheme, url = url.split("://", 1) 
+        assert self.scheme in ["http", "https", "file", "data", "view-source"]
         
-        if self.scheme != "file":
+        if self.scheme == "view-source":
+            self.source = True
+            self.scheme, url = url.split("://", 1)
+            assert self.scheme in ["http", "https"]
+    
+            if "/" not in url:
+                url = url + "/"
+            self.host, url = url.split("/", 1)
+            self.path = "/" + url
+    
+            if self.scheme == "http":
+                self.port = 80
+            elif self.scheme == "https":
+                self.port = 443
+    
+            if ":" in self.host:
+                self.host, port = self.host.split(":", 1)
+                self.port = int(port)
+        
+        elif self.scheme == "data":
+            self.source = False
+            self.mimetype, self.path = url.split(",", 1)
+        
+        elif self.scheme == "file":
+            self.source = False
+            self.path = url
+            if len(self.path) > 2 and self.path[0] == "/" and self.path[2] == ":":
+                self.path = self.path[1:]
+
+        else:  # http / https
+            self.source = False
             if "/" not in url:
                 url = url + "/"
             self.host, url = url.split("/", 1)
             self.path = "/" + url
 
         
-        #HEre we deem which scheme( http or https) is being used do we can map to the right port
+        #Here we deem which scheme( http or https) is being used do we can map to the right port
             if self.scheme == "http":
                 self.port = 80
             elif self.scheme == "https":
@@ -37,10 +73,6 @@ class URL:
             if ":" in self.host:
                 self.host, port = self.host.split(":", 1)
                 self.port = int(port)
-        else:
-            self.path = url
-            if len(self.path) > 2 and self.path[0] == "/" and self.path[2] == ":":
-                self.path = self.path[1:]
 
 
     #The request() method is where we create the socket and connect to the designated server,
@@ -50,9 +82,18 @@ class URL:
         
         
     def request(self):
+        if self.scheme == "data":
+            return urllib.parse.unquote(self.path)
+
         if self.scheme == "file":
             with open(self.path, "rb") as f:
                 return f.read().decode("utf8")
+
+        if self.url in cache:
+            body, expires = cache[self.url]
+            if expires == "never" or time.time() < expires:
+                print("Loading from cache!")
+                return body
 
 
 
@@ -107,6 +148,31 @@ class URL:
         content = response.read()
         s.close()
 
+        should_cache = False
+        expires = "never"
+
+        cc = response_headers.get("cache-control", "")
+
+        if cc == "no-store":
+            should_cache = False
+        elif cc.startswith("max-age="):
+            try:
+                seconds = int(cc.split("=")[1])
+                expires = time.time() + seconds
+                should_cache = True
+            except ValueError:
+                should_cache = False
+        elif cc == "":
+            # No Cache-Control header at all: safe to cache indefinitely
+            should_cache = True
+        else:
+            # Any other Cache-Control value we don't understand: don't risk it
+            should_cache = False
+
+        # Only cache successful GET responses that passed the checks above
+        if should_cache and status == "200":
+            cache[self.url] = (body := content, expires)
+
         #Finally, we display the body
         return content
 
@@ -114,20 +180,35 @@ class URL:
  
 #Here, the show() function will take the webpage's HTML  and print all the text, but not the tags(Will be changed later).
 def show(body):
+    i = 0
     in_tag = False
-    for c in body:
-        if c == "<":
+    while i < len(body):
+        # Handle entities BEFORE checking for tag brackets,
+        # but only when we're printing text (not inside a tag)
+        if not in_tag and body[i:i+4] == "&lt;":
+            print("<", end="")
+            i += 4
+        elif not in_tag and body[i:i+4] == "&gt;":
+            print(">", end="")
+            i += 4
+        elif body[i] == "<":
             in_tag = True
-        elif c == ">":
+            i += 1
+        elif body[i] == ">":
             in_tag = False
-        elif not in_tag:
-            print(c, end="")
+            i += 1
+        else:
+            print(body[i], end="")
+            i += 1
 
 
 #This will load the webpage.
 def load(url):
     body = url.request()
-    show(body)
+    if url.source:
+        print(body)
+    else:
+        show(body)
 
 if __name__ == "__main__":
     import sys
