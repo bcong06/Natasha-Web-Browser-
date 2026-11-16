@@ -20,10 +20,18 @@ class URL:
         
     def __init__(self, url):
         self.url = url
+        
         self.host = None 
         self.port = None
 
+        if url.startswith("data:"):
+            self.scheme = "data"
+            self.source = False
+            self.mimetype, self.path = url[len("data:"):].split(",", 1)
+            return
+
         self.scheme, url = url.split("://", 1) 
+        print("SCHEME:", self.scheme, "URL:", repr(url))
         assert self.scheme in ["http", "https", "file", "data", "view-source"]
         
         if self.scheme == "view-source":
@@ -83,6 +91,7 @@ class URL:
         
     def request(self):
         if self.scheme == "data":
+            
             return urllib.parse.unquote(self.path)
 
         if self.scheme == "file":
@@ -216,6 +225,6 @@ if __name__ == "__main__":
         url_str = sys.argv[1]
     else:
         # Change this to a real file on your computer(rmb to change)
-        url_str = "file:///home/yourname/test.html" 
+        url_str = r"file:///C:/Users/User/Desktop/A test directory/index.html"
     
     load(URL(url_str))
