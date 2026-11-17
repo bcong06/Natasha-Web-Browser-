@@ -5,6 +5,7 @@ import time
 
 
 cache = {}
+sockets = {}
 
 
 
@@ -30,8 +31,30 @@ class URL:
             self.mimetype, self.path = url[len("data:"):].split(",", 1)
             return
 
+
+        if url.startswith("view-source:"):
+            self.source = True
+            inner = url[len("view-source:"):]
+            self.scheme, rest = inner.split("://", 1)
+            assert self.scheme in ["http", "https"]
+
+            if "/" not in rest:
+                rest = rest + "/"
+            
+            self.host, path = rest.split("/", 1)
+            self.path = "/" + path
+
+            if self.scheme == "http":
+                self.port = 80
+            elif self.scheme == "https":
+                self.port = 443
+
+            if ":" in self.host:
+                self.host, port = self.host.split(":", 1)
+                self.port = int(port)
+            return
+
         self.scheme, url = url.split("://", 1) 
-        print("SCHEME:", self.scheme, "URL:", repr(url))
         assert self.scheme in ["http", "https", "file", "data", "view-source"]
         
         if self.scheme == "view-source":
@@ -90,100 +113,146 @@ class URL:
         
         
     def request(self):
-        if self.scheme == "data":
+        try:
+            if self.scheme == "data":
+                
+                return urllib.parse.unquote(self.path)
+
+            if self.scheme == "file":
+                with open(self.path, "rb") as f:
+                    return f.read().decode("utf8")
+
+            if self.url in cache:
+                body, expires = cache[self.url]
+                if expires == "never" or time.time() < expires:
+                    print("Loading from cache!")
+                    return body
+
+
+            key = (self.host, self.port)
+            if key in sockets:
+                s, response = sockets[key]
+            else:
+                s = socket.socket(
+                    family=socket.AF_INET,
+                    type=socket.SOCK_STREAM,
+                    proto=socket.IPPROTO_TCP,
+            )
+
+            #Here we connect to the host and the port (Port 80 for http, and port 443 for https)
+                s.connect ((self.host , self.port))
+                if self.scheme == "https":
+                    ctx = ssl.create_default_context()
+                    s = ctx.wrap_socket(s, server_hostname=self.host)
+                response = s.makefile("rb", newline=b"\r\n")
+                sockets[key] = (s, response)
+
             
-            return urllib.parse.unquote(self.path)
+            #This is the chunk that sends the requests
+            request = "GET {} HTTP/1.1\r\n".format(self.path)
 
-        if self.scheme == "file":
-            with open(self.path, "rb") as f:
-                return f.read().decode("utf8")
+            host_header = self.host
+            if (self.scheme == "http" and self.port != 80) or \
+            (self.scheme == "https" and self.port != 443):
+                host_header = "{}:{}".format(self.host, self.port)
+            
+            
 
-        if self.url in cache:
-            body, expires = cache[self.url]
-            if expires == "never" or time.time() < expires:
-                print("Loading from cache!")
-                return body
-
-
-
-        s = socket.socket(
-            family=socket.AF_INET,
-            type=socket.SOCK_STREAM,
-            proto=socket.IPPROTO_TCP,
-        )
-
-        #Here we connect to the host and the port (Port 80 for http, and port 443 for https)
-        s.connect ((self.host , self.port))
-        if self.scheme == "https":
-            ctx = ssl.create_default_context()
-            s = ctx.wrap_socket(s, server_hostname=self.host)
+            headers = {
+                "Host": self.host,
+                "Connection": "keep-alive",
+                "User-Agent": "MySimpleBrowser/1.0",
+            }
+            for name, value in headers.items():
+                request += "{}: {}\r\n".format(name, value)
+            
+            request += "\r\n"
+            
+            s.send(request.encode("utf8"))
 
         
-        #This is the chunk that sends the requests
-        request = "GET {} HTTP/1.1\r\n".format(self.path)
-        headers = {
-            "Host": self.host,
-            "Connection": "close",
-            "User-Agent": "MySimpleBrowser/1.0",
-        }
-        for name, value in headers.items():
-            request += "{}: {}\r\n".format(name, value)
+            #Here we read the server's response
+            
+
+            #And here we split the response. The first line is the status line
+            statusline = response.readline().decode("utf8")
+            version, status, explanation = statusline.split(" ", 2)
+
+            #Next, come the headers
+            response_headers = {}
+            while True:
+                line = response.readline().decode("utf8")
+                if line == "\r\n": 
+                    break
+                header, value = line.split(":", 1)
+                response_headers[header.casefold()] = value.strip()
+
+            is_gzip = response_headers.get("content-encoding", "") == "gzip"
+            is_chunked = response_headers.get("transfer-encoding", "") == "chunked"
+
+            #FInally, we get everything after the headers i.e the sent data
+            body_bytes = b""
+
+            if is_chunked:
+                while True:
+        # Read hex size line (bytes!)
+                    size_line = response.readline().strip()
+                    if not size_line: continue
         
-        request += "\r\n"
+        # Parse hex string to int
+                    chunk_size = int(size_line.split(b";")[0], 16)
         
-        s.send(request.encode("utf8"))
+                    if chunk_size == 0:
+                        response.readline() # consume trailing \r\n
+                        break
+            
+                    body_bytes += response.read(chunk_size)
+                    response.readline()     # consume trailing \r\n after chunk data
+            else:
+    # Original logic for non-chunked (Content-Length)
+                length = int(response_headers.get("content-length", 0))
+                while len(body_bytes) < length:
+                    chunk = response.read(length - len(body_bytes))
+                    if not chunk: break
+                    body_bytes += chunk
+            if is_gzip:
+                import gzip
+                body_bytes = gzip.decompress(body_bytes)
 
-       
-        #Here we read the server's response
-        response = s.makefile("r", encoding="utf8", newline="\r\n")
+            content = body_bytes.decode("utf8")
 
-        #And here we split the response. The first line is the status line
-        statusline = response.readline()
-        version, status, explanation = statusline.split(" ", 2)
-
-        #Next, come the headers
-        response_headers = {}
-        while True:
-            line = response.readline()
-            if line == "\r\n": 
-                break
-            header, value = line.split(":", 1)
-            response_headers[header.casefold()] = value.strip()
-
-        assert "transfer-encoding" not in response_headers
-        assert "content-encoding" not in response_headers
-
-        #FInally, we get everything after the headers i.e the sent data
-        content = response.read()
-        s.close()
-
-        should_cache = False
-        expires = "never"
-
-        cc = response_headers.get("cache-control", "")
-
-        if cc == "no-store":
             should_cache = False
-        elif cc.startswith("max-age="):
-            try:
-                seconds = int(cc.split("=")[1])
-                expires = time.time() + seconds
-                should_cache = True
-            except ValueError:
+            expires = "never"
+
+            cc = response_headers.get("cache-control", "")
+
+            if cc == "no-store":
                 should_cache = False
-        elif cc == "":
-            # No Cache-Control header at all: safe to cache indefinitely
-            should_cache = True
-        else:
-            # Any other Cache-Control value we don't understand: don't risk it
-            should_cache = False
+            elif cc.startswith("max-age="):
+                try:
+                    seconds = int(cc.split("=")[1])
+                    expires = time.time() + seconds
+                    should_cache = True
+                except ValueError:
+                    should_cache = False
+            elif cc == "":
+                # No Cache-Control header at all: safe to cache indefinitely
+                should_cache = True
+            else:
+                # Any other Cache-Control value we don't understand: don't risk it
+                should_cache = False
 
-        # Only cache successful GET responses that passed the checks above
-        if should_cache and status == "200":
-            cache[self.url] = (body := content, expires)
+            # Only cache successful GET responses that passed the checks above
+            if should_cache and status == "200":
+                cache[self.url] = (body := content, expires)
 
-        #Finally, we display the body
-        return content
+            #Finally, we display the body
+            return content
+        except Exception:
+            sockets.pop(key, None)
+            raise
+
+
 
  
  
@@ -192,8 +261,6 @@ def show(body):
     i = 0
     in_tag = False
     while i < len(body):
-        # Handle entities BEFORE checking for tag brackets,
-        # but only when we're printing text (not inside a tag)
         if not in_tag and body[i:i+4] == "&lt;":
             print("<", end="")
             i += 4
@@ -206,14 +273,16 @@ def show(body):
         elif body[i] == ">":
             in_tag = False
             i += 1
-        else:
+        elif not in_tag:
             print(body[i], end="")
             i += 1
-
+        else:
+            i += 1
 
 #This will load the webpage.
 def load(url):
     body = url.request()
+    
     if url.source:
         print(body)
     else:
@@ -225,6 +294,5 @@ if __name__ == "__main__":
         url_str = sys.argv[1]
     else:
         # Change this to a real file on your computer(rmb to change)
-        url_str = r"file:///C:/Users/User/Desktop/A test directory/index.html"
-    
+        url_str = r"https://browser.engineering/"
     load(URL(url_str))
