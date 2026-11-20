@@ -21,9 +21,16 @@ class URL:
         
     def __init__(self, url):
         self.url = url
+        self.redirect_target = None
+
+        
         
         self.host = None 
         self.port = None
+
+        if url.startswith("redirect:"):
+            self.redirect_target = url[9:]
+            return
 
         if url.startswith("data:"):
             self.scheme = "data"
@@ -112,7 +119,15 @@ class URL:
         
         
         
-    def request(self):
+    def request(self, depth = 0):
+        if depth > 10:
+            raise Exception("Too many redirects")
+        
+        # Handle redirect scheme
+        if self.redirect_target:
+            new_url = URL(self.redirect_target)
+            return new_url.request(depth + 1)
+
         try:
             if self.scheme == "data":
                 
@@ -178,6 +193,7 @@ class URL:
             statusline = response.readline().decode("utf8")
             version, status, explanation = statusline.split(" ", 2)
 
+            
             #Next, come the headers
             response_headers = {}
             while True:
@@ -186,6 +202,17 @@ class URL:
                     break
                 header, value = line.split(":", 1)
                 response_headers[header.casefold()] = value.strip()
+
+            if status.startswith("3"):
+                s.close()
+                sockets.pop((self.host, self.port), None)
+
+                location = response_headers["location"]
+                if location.startswith("/"):
+                    location = "{}://{}{}".format(self.scheme, self.host, location)
+
+                return URL("redirect" + ":" + location).request(depth + 1)
+
 
             is_gzip = response_headers.get("content-encoding", "") == "gzip"
             is_chunked = response_headers.get("transfer-encoding", "") == "chunked"
@@ -197,9 +224,11 @@ class URL:
                 while True:
         # Read hex size line (bytes!)
                     size_line = response.readline().strip()
-                    if not size_line: continue
+                    if not size_line: 
+                        continue
         
         # Parse hex string to int
+                  
                     chunk_size = int(size_line.split(b";")[0], 16)
         
                     if chunk_size == 0:
