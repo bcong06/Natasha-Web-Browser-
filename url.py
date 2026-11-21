@@ -2,10 +2,15 @@ import socket
 import ssl
 import urllib.parse
 import time
+import tkinter
 
 
 cache = {}
 sockets = {}
+
+WIDTH , HEIGHT = 800 , 600
+HSTEP, VSTEP = 13, 18
+SCROLL_STEP = 100
 
 
 
@@ -286,15 +291,16 @@ class URL:
  
  
 #Here, the show() function will take the webpage's HTML  and print all the text, but not the tags(Will be changed later).
-def show(body):
+def lex(body):
+    text = ""
     i = 0
     in_tag = False
     while i < len(body):
         if not in_tag and body[i:i+4] == "&lt;":
-            print("<", end="")
+            text += "<"
             i += 4
         elif not in_tag and body[i:i+4] == "&gt;":
-            print(">", end="")
+            text += ">"
             i += 4
         elif body[i] == "<":
             in_tag = True
@@ -303,25 +309,74 @@ def show(body):
             in_tag = False
             i += 1
         elif not in_tag:
-            print(body[i], end="")
+            text += body[i]
             i += 1
         else:
             i += 1
+    return text
+class Browser:
+    def __init__(self):
+        self.window = tkinter.Tk()
+        self.canvas = tkinter.Canvas(
+            self.window, 
+            width=WIDTH,
+            height=HEIGHT
+            )
+        self.canvas.pack()
+        self.scroll = 0
+        self.window.bind("<Down>", self.scrolldown)
+
+    def load(self, url):
+        body = url.request()
+        text = lex(body)
+        self.display_list = layout(text)
+        self.draw()
+
+    def draw(self):
+        self.canvas.delete("all")
+        for x, y, c in self.display_list:
+            if y > self.scroll + HEIGHT: continue
+            if y + VSTEP < self.scroll: continue
+            self.canvas.create_text(x, y - self.scroll, text=c)
+
+    def scrolldown(self, e):
+        self.scroll += SCROLL_STEP
+        self.draw()
 
 #This will load the webpage.
-def load(url):
-    body = url.request()
-    
-    if url.source:
-        print(body)
-    else:
-        show(body)
+
+
+def layout(text):
+    display_list = []
+    cursor_x, cursor_y = HSTEP, VSTEP
+    for c in text:
+        display_list.append((cursor_x, cursor_y, c))
+        cursor_x += HSTEP
+        if cursor_x >= WIDTH - HSTEP:
+            cursor_y += VSTEP
+            cursor_x = HSTEP
+        
+    return display_list
+
+
+
+
+
+
+#if __name__ == "__main__":
+    #import sys
+    #if len(sys.argv) > 1:
+        #url_str = sys.argv[1]
+    #else:
+        # Change this to a real file on your computer(rmb to change)
+        #url_str = r"https://browser.engineering/"
+    #load(URL(url_str))
 
 if __name__ == "__main__":
     import sys
-    if len(sys.argv) > 1:
-        url_str = sys.argv[1]
-    else:
-        # Change this to a real file on your computer(rmb to change)
-        url_str = r"https://browser.engineering/"
-    load(URL(url_str))
+    Browser().load(URL(sys.argv[1]))
+    tkinter.mainloop()
+
+
+
+
