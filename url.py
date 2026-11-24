@@ -4,10 +4,13 @@ import urllib.parse
 import time
 import tkinter
 import os
+import sys
+import tkinter.font
 
 
 cache = {}
 sockets = {}
+FONTS = {}
 
 WIDTH , HEIGHT = 800 , 600
 HSTEP, VSTEP = 13, 18
@@ -42,6 +45,12 @@ class URL:
     def __init__(self, url):
         self.url = url
         self.redirect_target = None
+
+        if url == "about:blank":
+            self.scheme = "about"
+            self.path = ""
+            self.source = False
+            return
 
         
         
@@ -140,6 +149,9 @@ class URL:
         
         
     def request(self, depth = 0):
+        if self.scheme == "about":
+            return "" 
+
         if depth > 10:
             raise Exception("Too many redirects")
 
@@ -310,36 +322,42 @@ class URL:
  
 #Here, the show() function will take the webpage's HTML  and print all the text, but not the tags(Will be changed later).
 def lex(body):
-    text = ""
-    i = 0
+    # Decode HTML entities first
+    body = urllib.parse.unquote(body)  # This handles %XX encoding
+    
+    # You can also replace common entities manually:
+    body = body.replace("&lt;", "<")
+    body = body.replace("&gt;", ">")
+    body = body.replace("&amp;", "&")
+    body = body.replace("&quot;", '"')
+    
+    out = []
+    buffer = ""
     in_tag = False
-    while i < len(body):
-        if not in_tag and body[i:i+4] == "&lt;":
-            text += "<"
-            i += 4
-        elif not in_tag and body[i:i+4] == "&gt;":
-            text += ">"
-            i += 4
-        elif body[i] == "<":
+    for c in body:
+        if c == "<":
             in_tag = True
-            i += 1
-        elif body[i] == ">":
+            if buffer: out.append(Text(buffer))
+            buffer = ""
+        elif c == ">":
             in_tag = False
-            i += 1
-        elif not in_tag:
-            text += body[i]
-            i += 1
+            out.append(Tag(buffer))
+            buffer = ""
         else:
-            i += 1
-    return text
+            buffer += c
+    if not in_tag and buffer:
+        out.append(Text(buffer))
+    return out
 class Browser:
-    def __init__(self):
+    def __init__(self,use_rtl = False):
         self.window = tkinter.Tk()
         screen_width = self.window.winfo_screenwidth()
         screen_height = self.window.winfo_screenheight()
         x = (screen_width - screen_width) // 2
         y = (screen_height - screen_height) // 2
         self.window.geometry(f"{screen_width}x{screen_height}")
+        self.window.attributes("-fullscreen", True)
+        self.original_geometry = "800x600" 
         self.window.title("Natasha")
         self.canvas = tkinter.Canvas(
             self.window, 
@@ -367,6 +385,11 @@ class Browser:
         self.window.bind("<B1-Motion>", self.scrolldrag)
 
         self.window.bind("<ButtonRelease-1>", self.release_scroll)
+
+        self.use_rtl = use_rtl
+
+        self.original_geometry = self.window.geometry()
+        self.window.bind("<F11>", self.toggle_fullscreen)
 
     def scrolldrag(self, e):
         # If the user is dragging the scrollbar
@@ -425,17 +448,32 @@ class Browser:
 
 
     def load(self, url):
-        body = url.request()
-        text = lex(body)
-        self.text = text
-        self.display_list = layout(text)
+        try:
+            if url == "about:blank":
+                self.current_url = URL("about:blank")
+            else:
+                self.current_url = URL(url)
 
-        if self.display_list:
-            last_y = self.display_list[-1][1]
-            self.content_height = last_y + VSTEP
-        else:
+            body = self.current_url.request()   # ← URL object, not the raw string
+            tokens = lex(body)
+            self.display_list = Layout(tokens, use_rtl=self.use_rtl).display_list
+            self.tokens = tokens
+
+            if self.display_list:
+                last_y = self.display_list[-1][1]
+                self.content_height = last_y + VSTEP
+            else:
+                self.content_height = 0
+        except Exception as e:
+            print(f"Error loading {url}: {e}")
+            print("Falling back to about:blank")
+            self.current_url = URL("about:blank")
+            body = self.current_url.request()
+            tokens = lex(body)
+            self.display_list = Layout(tokens, use_rtl=self.use_rtl).display_list
+            self.tokens = tokens
             self.content_height = 0
-        
+
         self.draw()
 
     def draw(self):
@@ -449,18 +487,22 @@ class Browser:
         # 3. Render Text and Emojis
         for item in self.display_list:
             # Unpack the tuple: (x, y, type, data)
-            x, y, type, data = item
+            x, y, type, data, font = item
             
             # Calculate the screen Y position (accounting for scroll)
             screen_y = y - self.scroll
             
             # Optimization: Skip items that are completely off-screen
+        
+            
             if screen_y > HEIGHT: continue
             if screen_y + VSTEP < 0: continue # Use VSTEP as a rough height for the check
+
+            
             
             if type == "text":
                 # Draw normal text
-                self.canvas.create_text(x, screen_y, text=data)
+                self.canvas.create_text(x, screen_y, text=data, font = font, anchor = 'nw')
             elif type == "image":
                 # Draw Emoji Image
                 filename = data
@@ -527,50 +569,144 @@ class Browser:
     def resize(self, e):
         self.width = e.width
         self.height = e.height
-
-       
-
+        
         global WIDTH
         WIDTH = self.width
-
         self.canvas.config(width=e.width, height=e.height)
-
         
-        if hasattr(self, 'text'):
-            self.display_list = layout(self.text)
-
-        self.scroll = 0
+        # Re-layout using the stored tokens
+        if hasattr(self, 'tokens'):
+            self.display_list = Layout(self.tokens, use_rtl=self.use_rtl).display_list
+        
+        self.draw()
+    
+    def toggle_fullscreen(self, e):
+        if self.window.attributes("-fullscreen"):
+            self.window.attributes("-fullscreen", False)
+            self.window.geometry("800x600")
+        else:
+            self.original_geometry = self.window.geometry()
+            self.window.attributes("-fullscreen", True)
+        
+        # Re-layout
+        if hasattr(self, 'tokens'):
+            self.display_list = Layout(self.tokens, use_rtl=self.use_rtl).display_list
+        
         self.draw()
 
+class Text:
+    def __init__(self, text):
+        self.text = text
 
-#This will load the webpage.
+class Tag:
+    def __init__(self, tag):
+        self.tag = tag
 
+def get_font(size, weight, style):
+    key = (size, weight, style)
+    if key not in FONTS:
+        font = tkinter.font.Font(size=size, weight=weight,
+            slant=style)
+        label = tkinter.Label(font=font)
+        FONTS[key] = (font, label)
+    return FONTS[key][0]
 
-def layout(text):
-    display_list = []
-    cursor_x, cursor_y = HSTEP, VSTEP
-    for c in text:
-        if c == '\n':
-            cursor_y += VSTEP 
-            cursor_x = HSTEP
-        else:
-            if is_emoji(c):
-                filename = get_emoji_filename(c)
-                if filename:
-                    display_list.append((cursor_x, cursor_y, "image", filename))
-                    cursor_x += EMOJI_WIDTH
-                else:
-                    display_list.append((cursor_x, cursor_y, c))
-                    cursor_x += HSTEP
-            else:
-                display_list.append((cursor_x, cursor_y, "text", c))
-                cursor_x += HSTEP
-            
-            if cursor_x >= WIDTH - HSTEP:
-                cursor_y += VSTEP
-                cursor_x = HSTEP
+class Layout:
+    def __init__(self, tokens, use_rtl=False):
+        self.display_list = []
+        self.tokens = tokens
+        self.use_rtl = use_rtl
+
         
-    return display_list
+        
+        # Initialize state variables as instance attributes
+        self.cursor_x = WIDTH - HSTEP if use_rtl else HSTEP
+        self.cursor_y = VSTEP
+        self.weight = "normal"
+        self.style = "roman"
+        self.size = 12
+
+        self.line = []
+        
+        # Loop over all tokens
+        for tok in tokens:
+            self.token(tok)
+        
+        self.flush()
+
+    def token(self, tok):
+        if isinstance(tok, Text):
+            for word in tok.text.split():
+                self.word(word)
+        elif isinstance(tok, Tag):
+            if tok.tag == "i":
+                self.style = "italic"
+            elif tok.tag == "/i":
+                self.style = "roman"
+            elif tok.tag == "b":
+                self.weight = "bold"
+            elif tok.tag == "/b":
+                self.weight = "normal"
+            elif tok.tag == "small":
+                self.size -= 2
+            elif tok.tag == "/small":
+                self.size += 2
+            elif tok.tag == "big":
+                self.size += 4
+            elif tok.tag == "/big":
+                self.size -= 4
+            elif tok.tag == "/p":
+                self.flush()
+                self.cursor_y += VSTEP
+
+    def word(self, word):
+        font = get_font(self.size, self.weight, self.style)
+        w = font.measure(word)
+        space_w = font.measure(" ")
+    
+        # Check if word fits on the current line
+        if self.use_rtl:
+            if self.cursor_x - w - space_w < 0:
+                self.flush()          # ← Flushes old line, resets cursor_y AND cursor_x
+        else:
+            if self.cursor_x + w + space_w > WIDTH - HSTEP:
+                self.flush()          # ← Same thing
+    
+    # Add to BUFFER (not display_list) — no y yet!
+        self.line.append((self.cursor_x, word, font))
+    
+    # Move cursor
+        if self.use_rtl:
+            self.cursor_x -= w + space_w
+        else:
+            self.cursor_x += w + space_w
+
+    def flush(self):
+        if not self.line:
+            return
+        
+        # Get metrics for all words in the current line
+        metrics = [font.metrics() for x, word, font in self.line]
+        max_ascent = max([m["ascent"] for m in metrics])
+        max_descent = max([m["descent"] for m in metrics])
+        
+        # Calculate the baseline
+        baseline = self.cursor_y + 1.25 * max_ascent
+        
+        # Move words from buffer to display list with correct Y
+        for x, word, font in self.line:
+            y = baseline - font.metrics("ascent")
+            self.display_list.append((x, y, "text", word, font))
+        
+        # Update cursor_y to move past this line
+        self.cursor_y = baseline + 1.25 * max_descent
+        
+        # Reset the line buffer and x cursor
+        self.line = []
+        self.cursor_x = WIDTH - HSTEP if self.use_rtl else HSTEP
+
+
+
 
 
 
@@ -587,8 +723,14 @@ def layout(text):
     #load(URL(url_str))
 
 if __name__ == "__main__":
-    import sys
-    Browser().load(URL(sys.argv[1]))
+    use_rtl = "--rtl" in sys.argv
+    sys.argv = [arg for arg in sys.argv if arg != "--rtl"]
+    if len(sys.argv) > 1:
+        Browser(use_rtl=use_rtl).load(sys.argv[1])
+    else:
+        print("Usage: python url.py <url> [--rtl]")
+
+    
     tkinter.mainloop()
 
 
