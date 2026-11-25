@@ -6,6 +6,7 @@ import tkinter
 import os
 import sys
 import tkinter.font
+import re
 
 
 cache = {}
@@ -16,6 +17,7 @@ WIDTH , HEIGHT = 800 , 600
 HSTEP, VSTEP = 13, 18
 SCROLL_STEP = 100
 EMOJI_WIDTH , EMOJI_HEIGHT = 16 , 16
+SOFT_HYPHEN = "\u00AD"
 
 EMOJI_MAP = {
     "😀": "grinning.png",
@@ -334,19 +336,28 @@ def lex(body):
     out = []
     buffer = ""
     in_tag = False
+    in_pre = False
     for c in body:
         if c == "<":
             in_tag = True
-            if buffer: out.append(Text(buffer))
+            if buffer: 
+                out.append(Text(buffer,preserve_ws=in_pre))
             buffer = ""
         elif c == ">":
             in_tag = False
-            out.append(Tag(buffer))
+            # Parse the tag
+            tag_content = buffer.strip()
+            if tag_content:
+                if tag_content.lower().startswith("pre"):
+                    in_pre = True
+                elif tag_content.lower() == "/pre":
+                    in_pre = False
+                out.append(Tag(tag_content))
             buffer = ""
         else:
             buffer += c
     if not in_tag and buffer:
-        out.append(Text(buffer))
+        out.append(Text(buffer,preserve_ws=in_pre))
     return out
 class Browser:
     def __init__(self,use_rtl = False):
@@ -476,6 +487,8 @@ class Browser:
 
         self.draw()
 
+        
+
     def draw(self):
         # 1. Clear the canvas
         self.canvas.delete("all")
@@ -595,8 +608,9 @@ class Browser:
         self.draw()
 
 class Text:
-    def __init__(self, text):
+    def __init__(self, text, preserve_ws = False):
         self.text = text
+        self.preserve_ws = preserve_ws
 
 class Tag:
     def __init__(self, tag):
@@ -610,6 +624,23 @@ def get_font(size, weight, style):
         label = tkinter.Label(font=font)
         FONTS[key] = (font, label)
     return FONTS[key][0]
+
+def get_mono_font(size, weight, style):
+        key = ("mono", size, weight, style)
+        if key not in FONTS:
+            font = tkinter.font.Font(family="Courier New", size=size,
+            weight=weight, slant=style)
+            label = tkinter.Label(font=font)
+            FONTS[key] = (font, label)
+        return FONTS[key][0]
+
+
+def has_class(tag_content, cls):
+    match = re.search(r'class\s*=\s*["\']([^"\']*)["\']', tag_content, re.IGNORECASE)
+    if not match:
+        return False
+    classes = match.group(1).split()
+    return cls in classes
 
 class Layout:
     def __init__(self, tokens, use_rtl=False):
@@ -627,6 +658,11 @@ class Layout:
         self.size = 12
 
         self.line = []
+
+        self.is_title = False
+        self.superscript = False
+        self.small_caps = False
+        self.in_pre = False
         
         # Loop over all tokens
         for tok in tokens:
@@ -636,10 +672,21 @@ class Layout:
 
     def token(self, tok):
         if isinstance(tok, Text):
-            for word in tok.text.split():
-                self.word(word)
+            if tok.preserve_ws:
+                self.pre_text(tok.text)
+            else:
+                for word in tok.text.split():
+                    self.word(word)
         elif isinstance(tok, Tag):
-            if tok.tag == "i":
+            tag_content = tok.tag.lower()
+
+            if tag_content.startswith("h1") and has_class(tok.tag, "title"):
+                self.is_title = True
+            elif tok.tag == "/h1":
+                self.flush()
+                self.cursor_y += VSTEP * 2
+                self.is_title = False
+            elif tok.tag == "i":
                 self.style = "italic"
             elif tok.tag == "/i":
                 self.style = "roman"
@@ -655,25 +702,71 @@ class Layout:
                 self.size += 4
             elif tok.tag == "/big":
                 self.size -= 4
+            elif tok.tag == "p":
+                pass
             elif tok.tag == "/p":
                 self.flush()
-                self.cursor_y += VSTEP
+                self.cursor_y += VSTEP * 2
+            elif tok.tag == "sup":
+                self.size = self.size // 2
+                self.superscript = True
+            elif tok.tag == "/sup":
+                self.size = 12  
+                self.superscript = False
+            elif tok.tag == "abbr":
+                self.small_caps = True
+            elif tok.tag == "/abbr":
+                self.small_caps = False
+            elif tag_content.startswith("pre"):
+                self.flush()
+                self.in_pre = True
+            elif tag_content == "/pre":
+                self.flush()
+                self.cursor_x = WIDTH - HSTEP if self.use_rtl else HSTEP
+                self.cursor_y += VSTEP * 2
+                self.in_pre = False
+
+                
 
     def word(self, word):
+        if self.small_caps:
+            self.word_small_caps(word)
+            return
+        
+        clean_word = word.replace(SOFT_HYPHEN, "")
+
         font = get_font(self.size, self.weight, self.style)
         w = font.measure(word)
         space_w = font.measure(" ")
+        
     
         # Check if word fits on the current line
         if self.use_rtl:
             if self.cursor_x - w - space_w < 0:
-                self.flush()          # ← Flushes old line, resets cursor_y AND cursor_x
+                if SOFT_HYPHEN in word:
+                    self.hyphenate_word(word, font, space_w)
+                    return # We handled it, don't proceed to append
+                else:
+                    self.flush()           # ← Flushes old line, resets cursor_y AND cursor_x
         else:
             if self.cursor_x + w + space_w > WIDTH - HSTEP:
-                self.flush()          # ← Same thing
-    
-    # Add to BUFFER (not display_list) — no y yet!
-        self.line.append((self.cursor_x, word, font))
+                if SOFT_HYPHEN in word:
+                    self.hyphenate_word(word, font, space_w)
+                    return
+                else:
+                    self.flush()         
+
+        if self.is_title:
+            if self.line:
+                prev_x = self.line[-1][0]
+                prev_font = self.line[-1][2]
+                x = prev_x + prev_font.measure(" ") + prev_font.measure(self.line[-1][1])
+            else:
+                x = 0
+            self.line.append((x, word, font,self.superscript))
+        else:
+            # Add to BUFFER (not display_list) — no y yet!
+            self.line.append((self.cursor_x, word, font, self.superscript))
     
     # Move cursor
         if self.use_rtl:
@@ -681,30 +774,366 @@ class Layout:
         else:
             self.cursor_x += w + space_w
 
+    def pre_text(self, text):
+        buffer = ""
+        for c in text:
+            if c == "\n":
+                if buffer:
+                    self.pre_word(buffer)
+                    buffer = ""
+                self.flush()               
+            elif c == " ":
+                if buffer:
+                    self.pre_word(buffer)
+                    buffer = ""
+                self.cursor_x += self.get_pre_font().measure(" ")
+            elif c == "\t":
+                if buffer:
+                    self.pre_word(buffer)
+                    buffer = ""
+                font = self.get_pre_font()
+                char_w = font.measure("M")  
+                if char_w <= 0:
+                    char_w = font.measure(" ")
+                stop_w = char_w * 8
+                offset = self.cursor_x - HSTEP
+            
+                remainder = offset % stop_w
+                advance = stop_w - remainder if remainder != 0 else stop_w
+                self.cursor_x += advance
+            else:
+                buffer += c
+        if buffer:
+            self.pre_word(buffer)
+
+    def pre_word_small_caps(self, word):
+        for char in word:
+            if char.islower():
+                font = get_mono_font(self.size - 4, "bold", self.style)
+                display_char = char.upper()
+            else:
+                font = self.get_pre_font()
+                display_char = char
+            
+            w = font.measure(display_char)
+            self.line.append((self.cursor_x, display_char, font, self.superscript))
+            if self.use_rtl:
+                self.cursor_x -= w
+            else:
+                self.cursor_x += w
+
+
+    def get_pre_font(self):
+        return get_mono_font(self.size, self.weight, self.style)
+
+    def pre_word(self, word):
+        if self.small_caps:
+            self.pre_word_small_caps(word)
+            return
+        
+        font = self.get_pre_font()
+        w = font.measure(word)
+        if self.is_title:
+            if self.line:
+                prev_x = self.line[-1][0]
+                prev_font = self.line[-1][2]
+                x = prev_x + prev_font.measure(word) 
+            else:
+                x = self.cursor_x
+            self.line.append((x, word, font, self.superscript))
+        else:
+            self.line.append((self.cursor_x, word, font, self.superscript))
+        self.cursor_x += w
+
     def flush(self):
         if not self.line:
+            self.cursor_x = WIDTH - HSTEP if self.use_rtl else HSTEP
             return
         
         # Get metrics for all words in the current line
-        metrics = [font.metrics() for x, word, font in self.line]
+        metrics = [font.metrics() for x, word, font, is_superscript in self.line]
         max_ascent = max([m["ascent"] for m in metrics])
         max_descent = max([m["descent"] for m in metrics])
         
         # Calculate the baseline
         baseline = self.cursor_y + 1.25 * max_ascent
         
+        x_offset = 0
+        if self.is_title and self.line:
+            # Calculate total width of the line
+            last_x = self.line[-1][0]
+            last_font = self.line[-1][2]
+            last_word = self.line[-1][1]
+            total_width = last_x + last_font.measure(last_word) + last_font.measure(" ")
+            
+            # Calculate left padding to center
+            left_pad = (WIDTH - HSTEP - total_width) / 2
+            if left_pad < 0:
+                left_pad = 0
+            
+            # Shift all words
+            x_offset = left_pad
         # Move words from buffer to display list with correct Y
-        for x, word, font in self.line:
-            y = baseline - font.metrics("ascent")
-            self.display_list.append((x, y, "text", word, font))
+        for x, word, font, is_superscript in self.line:  # ← Unpack is_superscript
+            if is_superscript:
+                normal_ascent = self._get_normal_ascent()
+                y = baseline - normal_ascent
+            else:
+                y = baseline - font.metrics("ascent")
+            
+            self.display_list.append((x + x_offset, y, "text", word, font))
         
         # Update cursor_y to move past this line
-        self.cursor_y = baseline + 1.25 * max_descent
+        if self.superscript:
+            pass
+        else:
+            self.cursor_y = baseline + 1.25 * max_descent
         
         # Reset the line buffer and x cursor
         self.line = []
         self.cursor_x = WIDTH - HSTEP if self.use_rtl else HSTEP
+    
+    def _get_normal_ascent(self):
+        # Create a temporary font of size 12 to measure the "normal" height
+        normal_font = tkinter.font.Font(size=12)
+        return normal_font.metrics("ascent")
 
+    def hyphenate_word(self, word, font, space_w):
+        # Find ALL soft hyphen positions
+        sh_positions = []
+        start = 0
+        while True:
+            pos = word.find(SOFT_HYPHEN, start)
+            if pos == -1:
+                break
+            sh_positions.append(pos)
+            start = pos + 1
+        
+        if not sh_positions:
+            # No soft hyphens, force wrap
+            self.flush()
+            self.word(word)
+            return
+
+        # Try to find the best break point (last one that fits)
+        for sh_pos in reversed(sh_positions):
+            part1 = word[:sh_pos]
+            w1 = font.measure(part1)
+            
+            # Check if part1 + hyphen + space fits
+            if self.use_rtl:
+                if self.cursor_x - w1 - font.measure("-") - space_w >= 0:
+                    self._break_and_flush(word, sh_pos, font, space_w)
+                    return
+            else:
+                if self.cursor_x + w1 + font.measure("-") + space_w <= WIDTH - HSTEP:
+                    self._break_and_flush(word, sh_pos, font, space_w)
+                    return
+        
+        # No break point fits, force wrap
+        self.flush()
+        self.word(word)
+
+    def _break_and_flush(self, word, sh_pos, font, space_w):
+        # Split the word
+        part1 = word[:sh_pos]
+        part2 = word[sh_pos + 1:]
+        
+        # Draw part1 with a hyphen
+        display_part1 = part1 + "-"
+        
+        # Add to buffer
+        if self.is_title:
+            if self.line:
+                prev_x = self.line[-1][0]
+                prev_font = self.line[-1][2]
+                x = prev_x + prev_font.measure(" ") + prev_font.measure(self.line[-1][1])
+            else:
+                x = 0
+            self.line.append((x, display_part1, font, self.superscript))
+        else:
+            self.line.append((self.cursor_x, display_part1, font, self.superscript))
+        
+        # Move cursor for part1 + hyphen
+        w1 = font.measure(part1)
+        if self.use_rtl:
+            self.cursor_x -= w1 + font.measure("-") + space_w
+        else:
+            self.cursor_x += w1 + font.measure("-") + space_w
+            
+        # Flush to move to next line
+        self.flush()
+        
+        # Recursively handle the remainder
+        self.word(part2)
+
+    def _break_and_flush_small_caps(self, word, sh_pos):
+        # Split the word
+        part1 = word[:sh_pos]
+        part2 = word[sh_pos + 1:]
+        
+        # Draw part1 with a hyphen
+        display_part1 = part1 + "-"
+        
+        # Use the small caps font for part1
+        font_small_caps = get_font(self.size - 4, "bold", "roman")
+        space_font = get_font(self.size, self.weight, self.style)
+        
+        # Measure part1 for cursor movement
+        w1 = font_small_caps.measure(display_part1)
+        space_w = font.measure(" ")
+        
+        # Add to buffer
+        if self.is_title:
+            if self.line:
+                prev_x = self.line[-1][0]
+                prev_font = self.line[-1][2]
+                x = prev_x + prev_font.measure(" ") + prev_font.measure(self.line[-1][1])
+            else:
+                x = 0
+            self.line.append((x, display_part1, font_small_caps, self.superscript))
+        else:
+            self.line.append((self.cursor_x, display_part1, font_small_caps, self.superscript))
+        
+        # Move cursor for part1 + hyphen
+        if self.use_rtl:
+            self.cursor_x -= w1 + font_small_caps.measure("-") + space_w
+        else:
+            self.cursor_x += w1 + font_small_caps.measure("-") + space_w
+            
+        # Flush to move to next line
+        self.flush()
+        
+        # Recursively handle the remainder
+        self.word(part2)
+    
+    
+    def measure_small_caps_word(self, word):
+        w = 0
+        for char in word:
+            if char.islower():
+                font = get_font(self.size - 4, "bold", "roman")
+            else:
+                font = get_font(self.size, self.weight, self.style)
+            w += font.measure(char)
+        return w
+
+    
+    def word_small_caps(self, word):
+        # Handle soft hyphens: remove them for measurement but keep the structure
+        clean_word = word.replace(SOFT_HYPHEN, "")
+        
+        # Measure the whole word first
+        w = 0
+        for char in word:
+            if char.islower():
+                font = get_font(self.size - 4, "bold", "roman")
+            else:
+                font = get_font(self.size, self.weight, self.style)
+            w += font.measure(char)
+        space_w = font.measure(" ")
+        
+        # Check if word fits on the current line
+        if self.use_rtl:
+            if self.cursor_x - w - space_w < 0:
+                if SOFT_HYPHEN in word:
+                    self.hyphenate_word_small_caps(word)
+                    return
+                else:
+                    self.flush()
+        else:
+            if self.cursor_x + w + space_w > WIDTH - HSTEP:
+                if SOFT_HYPHEN in word:
+                    self.hyphenate_word_small_caps(word)
+                    return
+                else:
+                    self.flush()
+
+        # Process each character
+        for char in word:
+            # Determine the font for this character
+            if char.islower():
+                # Small caps: bold, smaller, uppercase
+                small_caps_size = self.size - 4
+                font = get_font(small_caps_size, "bold", "roman")
+                display_char = char.upper()
+            else:
+                # Normal font
+                font = get_font(self.size, self.weight, self.style)
+                display_char = char
+            
+            w = font.measure(display_char)
+            space_w = font.measure(" ")
+        
+            # Check if character fits on the current line
+            if self.use_rtl:
+                if self.cursor_x - w - space_w < 0:
+                    self.flush()
+            else:
+                if self.cursor_x + w + space_w > WIDTH - HSTEP:
+                    self.flush()
+
+            if self.is_title:
+                if self.line:
+                    prev_x = self.line[-1][0]
+                    prev_font = self.line[-1][2]
+                    x = prev_x + prev_font.measure(" ") + prev_font.measure(self.line[-1][1])
+                else:
+                    x = 0
+                self.line.append((x, display_char, font, self.superscript))
+            else:
+                self.line.append((self.cursor_x, display_char, font, self.superscript))
+        
+        # Move cursor
+            if self.use_rtl:
+                self.cursor_x -= w
+            else:
+                self.cursor_x += w
+
+    def hyphenate_word_small_caps(self, word):
+        # Find ALL soft hyphen positions
+        sh_positions = []
+        start = 0
+        while True:
+            pos = word.find(SOFT_HYPHEN, start)
+            if pos == -1:
+                break
+            sh_positions.append(pos)
+            start = pos + 1
+        
+        if not sh_positions:
+            # No soft hyphens, force wrap
+            self.flush()
+            self.word(word)
+            return
+
+        # Try to find the best break point (last one that fits)
+        for sh_pos in reversed(sh_positions):
+            part1 = word[:sh_pos]
+            w1 = 0
+            for char in part1:
+                if char.islower():
+                    font = get_font(self.size - 4, "bold", "roman")
+                else:
+                    font = get_font(self.size, self.weight, self.style)
+                w1 += font.measure(char)
+            space_w = font.measure(" ")
+            
+            # Check if part1 + hyphen + space fits
+            if self.use_rtl:
+                if self.cursor_x - w1 - get_font(self.size, "bold", "roman").measure("-") - space_w >= 0:
+                    self._break_and_flush_small_caps(word, sh_pos)
+                    return
+            else:
+                if self.cursor_x + w1 + get_font(self.size, "bold", "roman").measure("-") + space_w <= WIDTH - HSTEP:
+                    self._break_and_flush_small_caps(word, sh_pos)
+                    return
+        
+        # No break point fits, force wrap
+        self.flush()
+        self.word(word)
+
+    
 
 
 
